@@ -2959,10 +2959,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             if mode in ("explicit_thinking", "explicit_enable_thinking"):
                 toggle = mode.replace("explicit_", "")
-                return (
-                    request.chat_template_kwargs is not None
-                    and request.chat_template_kwargs.get(toggle) is True
-                )
+                _explicit = None
+                if request.chat_template_kwargs is not None:
+                    _explicit = request.chat_template_kwargs.get(toggle)
+                if _explicit is not None:
+                    return _explicit is True
+                # The prompt side already defaults to thinking via
+                # SGLANG_DEFAULT_THINKING; the response parser has to follow the
+                # same default, otherwise the think block is never split and
+                # leaks into `content` (reasoning_tokens stays 0) for clients
+                # that cannot send chat_template_kwargs.thinking themselves.
+                return envs.SGLANG_DEFAULT_THINKING.get()
             logger.warning(
                 "Unknown reasoning_default mode '%s', defaulting to reasoning disabled",
                 mode,
