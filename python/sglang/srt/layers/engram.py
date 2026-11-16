@@ -572,6 +572,15 @@ def _drop_page_cache_once(reason: str) -> None:
     if _page_cache_dropped:
         return
     _page_cache_dropped = True
+    # Every TP rank used to issue posix_fadvise(DONTNEED) over the whole
+    # checkpoint: on a 469 GiB model that is 3.7 TiB of eviction work inside the
+    # kernel, measured at 20-35 min of startup with syscall-bound spinning.
+    # The engram shard is prefaulted with MADV_HUGEPAGE anyway, so the drop is
+    # not needed for huge pages. Opt back in with =1 if a collapse ever fails.
+    import os as _os
+
+    if _os.getenv("SGLANG_DSV41_ENGRAM_DROP_PAGECACHE", "0") != "1":
+        return
     files, nbytes = drop_checkpoint_page_cache()
     logger.info(
         "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB) %s",
