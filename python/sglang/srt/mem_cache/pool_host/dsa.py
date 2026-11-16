@@ -138,8 +138,42 @@ class DSAIndexerPoolHost(HostKVCache):
             )
         self.init_kv_buffer()
         self._init_write_back_staging_buffers()
+        self._validate_packed_draft_pools()
         self.lock = threading.RLock()
         self.clear()
+
+    def _validate_packed_draft_pools(self):
+        """0.5.21 packs target + draft indexer pointers into one table and drives them
+        with a single page-index array.  That is only sound when every pool shares the
+        target's key format *and* its page count; nothing checked it upstream before
+        #40913, so a mismatch surfaced as a GPU memory violation instead of an error."""
+        target = self.device_pool
+        tgt_bufs = getattr(target, "index_k_with_scale_buffer", None)
+        if not tgt_bufs:
+            return
+        tgt_fmt = (getattr(target, "index_head_dim", None),
+                   getattr(target, "quant_block_size", None))
+        tgt_pages = tgt_bufs[0].shape[0]
+        for i, draft in enumerate(self.mtp_draft_device_pools):
+            bufs = getattr(draft, "index_k_with_scale_buffer", None)
+            if not bufs:
+                raise ValueError(
+                    f"[hicache] draft pool[{i}] has no index_k_with_scale_buffer but "
+                    f"target has {len(tgt_bufs)} buffers; the packed pointer table "
+                    f"will address the wrong pool"
+                )
+            fmt = (getattr(draft, "index_head_dim", None),
+                   getattr(draft, "quant_block_size", None))
+            if fmt != tgt_fmt:
+                raise ValueError(
+                    f"[hicache] draft pool[{i}] index key format {fmt} != target {tgt_fmt}"
+                )
+            if bufs[0].shape[0] != tgt_pages:
+                raise ValueError(
+                    f"[hicache] draft pool[{i}] has {bufs[0].shape[0]} indexer pages, "
+                    f"target has {tgt_pages}; a shared page index can read past the "
+                    f"draft buffer (this is the 0.5.21 HiCache crash)"
+                )
 
     def get_size_per_token(self):
         return (
