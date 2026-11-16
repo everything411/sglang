@@ -464,6 +464,67 @@ def _dsv4_run_bf16_sparse_prefill_attention_v2(
         extra_topk_length=extra_topk_length,
     )[0]
 
+def _dsv4_run_bf16_sparse_prefill_attention_split(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int,
+    topk_length: Optional[torch.Tensor] = None,
+    extra_kv: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Sparse prefill over two KV sources without materialising a unified copy.
+
+    Runs the kernel once per source and merges with the (natural-log) lse that the
+    kernel returns; ``attn_sink`` is applied once at the end with the same
+    ``exp(lse) / (exp(lse) + exp(sink))`` factor the kernel uses internally.
+    """
+    import flash_mla
+
+    q = q.squeeze(1).contiguous()
+    kv = kv.flatten(0, 1).contiguous()
+    o1, _ml1, lse1 = flash_mla.flash_mla_sparse_fwd(
+        q=q, kv=kv, indices=indices, sm_scale=sm_scale, d_v=d_v,
+        topk_length=topk_length,
+    )
+    o = o1
+    lse = lse1
+    if extra_kv is not None and extra_indices is not None:
+        ekv = extra_kv.flatten(0, 1).contiguous()
+        o2, _ml2, lse2 = flash_mla.flash_mla_sparse_fwd(
+            q=q, kv=ekv, indices=extra_indices, sm_scale=sm_scale, d_v=d_v,
+            topk_length=extra_topk_length,
+        )
+        # an all-invalid side comes back with +inf lse; make it contribute nothing
+        neg_inf = float("-inf")
+        l1 = torch.where(torch.isfinite(lse1), lse1, torch.full_like(lse1, neg_inf))
+        l2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, neg_inf))
+        m = torch.maximum(l1, l2)
+        w1 = torch.exp(l1 - m)
+        w2 = torch.exp(l2 - m)
+        den = w1 + w2
+        safe = den > 0
+        denc = den.clamp(min=1e-30)
+        # keep the elementwise merge in bf16: fp32 upcasts of [s_q, h, 512] cost
+        # GBs of traffic per layer and dominate the prefill time
+        r1 = (w1 / denc).to(torch.bfloat16)
+        r2 = (w2 / denc).to(torch.bfloat16)
+        acc = o1 * r1[..., None] + o2 * r2[..., None]
+        if not bool(safe.all()):
+            acc = torch.where(safe[..., None], acc, torch.zeros_like(acc))
+        lse = torch.where(
+            safe, m + torch.log(denc), torch.full_like(m, neg_inf)
+        )
+        o = acc
+    if attn_sink is not None:
+        scale = torch.exp(lse) / (torch.exp(lse) + torch.exp(attn_sink))
+        o = (o.float() * scale[..., None]).to(torch.bfloat16)
+    return o
+
+
 def _create_flashmla_metadata():
     if get_platform().is_sm120 or _is_xpu:
         return None
@@ -4128,6 +4189,19 @@ class DeepseekV4AttnBackend(
                     )
 
                 if swa_k_cache.dtype == torch.bfloat16:
+                    if envs.SGLANG_DSV4_PREFILL_SPLIT_KV.get():
+                        return _dsv4_run_bf16_sparse_prefill_attention_split(
+                            q=q,
+                            kv=swa_k_cache,
+                            indices=swa_page_indices,
+                            topk_length=swa_topk_lengths,
+                            extra_kv=extra_k_cache,
+                            extra_indices=extra_indices,
+                            extra_topk_length=extra_topk_lengths,
+                            sm_scale=self.softmax_scale,
+                            d_v=self.head_dim_v,
+                            attn_sink=attn_sink,
+                        )
                     if envs.MX_OPT_DSV4_PREFILL_ATTN.get():
                         return _dsv4_run_bf16_sparse_prefill_attention_v2(
                             q=q,
