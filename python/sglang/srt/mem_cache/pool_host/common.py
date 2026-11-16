@@ -196,6 +196,14 @@ def _cuda_host_register(
         raise
 
 
+def _error_string(cudart, rc: int) -> str:
+    """MACA returns a plain int; torch's binding insists on a cudaError enum."""
+    try:
+        return cudart.cudaGetErrorString(torch._C._cudart.cudaError(int(rc)))
+    except Exception:
+        return f"rc={rc}"
+
+
 def _cuda_host_unregister_ranges(
     cudart, registered_ranges: list[tuple[int, int]], *, operation: str
 ) -> list[tuple[int, int]]:
@@ -208,7 +216,7 @@ def _cuda_host_unregister_ranges(
                 "cudaHostUnregister failed during %s (rc=%d, %s) for ptr=%#x size=%d",
                 operation,
                 rc,
-                cudart.cudaGetErrorString(rc),
+                _error_string(cudart, rc),
                 ptr,
                 size,
             )
