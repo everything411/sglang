@@ -2387,6 +2387,13 @@ def _num_slices_for(k: int) -> int:
 
 
 def hc_mix_stats(x_flat: torch.Tensor, hc_fn: torch.Tensor, eps: float) -> torch.Tensor:
+    # MACA_HC_MIX_STATS_TORCH: the Triton split-K kernel trips the MACA
+    # TritonGPUReduceDataDuplication pass; use the equivalent torch math.
+    _xf = x_flat.float()
+    return torch.nn.functional.linear(
+        _xf, hc_fn
+    ) * torch.rsqrt(_xf.square().mean(-1, keepdim=True) + eps)
+
     """Batch-invariant F.linear(x_flat.float(), hc_fn) * rsqrt(mean(x_flat^2) + eps).
 
     x_flat is [M, K] in any float dtype; hc_fn is [MIX, K] fp32; returns [M, MIX] fp32.
