@@ -289,6 +289,20 @@ class DSAIndexerPoolHost(HostKVCache):
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
+        if device_page_indices.numel():
+            logger.warning(
+                "[hicache-probe] P=%d max_dev_page=%d indexer_page_num=%d "
+                "target_layers=%d total_layers=%d n_ptrs=%d "
+                "pool_pages=%s stride=%d",
+                device_page_indices.numel(),
+                int(device_page_indices.max()),
+                self.indexer_page_num,
+                self.target_layer_num,
+                self.layer_num,
+                len(self.packed_device_index_buffers),
+                [b.shape[0] for b in self.packed_device_index_buffers[:min(6, len(self.packed_device_index_buffers))]],
+                self.indexer_page_stride_size,
+            )
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
             if self.layout == "layer_first":
