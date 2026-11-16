@@ -162,6 +162,123 @@ class _OngoingPrefetch(NamedTuple):
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
 
 
+def _promote_enabled() -> bool:
+    import os
+    return os.environ.get("SGLANG_OPT_SWA_PROMOTE_DEAD_HEAD", "0") not in (
+        "", "0", "false", "False", "no")
+
+
+def _promote_replay_len(cache) -> int:
+    """Tokens a replay needs so every SWA layer's last window is exact."""
+    import os
+    override = os.environ.get("SGLANG_OPT_SWA_RECOMPUTE_LEN", "")
+    if override:
+        return int(override)
+    win = cache.sliding_window_size or 0
+    page = cache.page_size or 1
+    layers = os.environ.get("SGLANG_OPT_SWA_LAYERS", "")
+    if not win:
+        return 0
+    if not layers:
+        # DSV4.1-Flash: 43 SWA layers (see compress_ratios). Align to page.
+        try:
+            layers = str(cache.swa_layers_num)
+        except Exception:
+            layers = "43"
+    n = int(layers)
+    inner = (win + page - 1) // page * page + (n - 1) * win
+    return (inner + page - 1) // page * page
+
+
+def _promote_log(msg, *args):
+    try:
+        import time as _t
+        now = _t.time()
+        st = _promote_log.__dict__
+        if now - st.get("last", 0.0) < 0.7:
+            return
+        st["last"] = now
+        import logging
+        logging.getLogger(__name__).warning(
+            "%s ts=%s", msg % args, _t.strftime("%H:%M:%S", _t.localtime()))
+    except Exception:
+        pass
+
+
+def _promote_dead_head_match(cache, params, result):
+    if not _promote_enabled():
+        return result
+    try:
+        key = getattr(params, "key", None)
+        plen = len(key) if key is not None else 0
+        if len(result.device_indices) != 0 or plen < 4096:
+            return result
+        win = getattr(cache, "sliding_window_size", None)
+        page = getattr(cache, "page_size", None) or 1
+        if not win:
+            _promote_log("[promote-diag] prompt=%d reason=no-window", plen)
+            return result
+        win_a = (win + page - 1) // page * page
+        replay = _promote_replay_len(cache)
+        floor = 2 * max(win_a, replay)
+        tc = cache.tree_core
+        full_len, node_id, _pinned = tc.match_full_device_prefix(key)
+        full_len = (full_len // page) * page
+        if full_len < floor:
+            _promote_log("[promote-diag] prompt=%d full=%d reason=gain-too-small need=%d",
+                         plen, full_len, floor)
+            return result
+        root = cache.root_node_handle()
+        full_idx = tc.collect_full_device_indices(node_id, root)
+        if len(full_idx) < full_len:
+            _promote_log("[promote-diag] prompt=%d full=%d idx=%d reason=idx-short",
+                         plen, full_len, len(full_idx))
+            return result
+        full_idx = full_idx[:full_len]
+
+        ranges = tc.swa_tombstone_ranges(key, full_len - win_a, full_len)
+        if ranges:
+            # Tail window is gone: reuse only up to the replay start and let the
+            # normal prefill rebuild the trailing span (this is the #43009 replay).
+            cut = full_len - replay
+            if cut < win_a:
+                _promote_log("[promote-diag] prompt=%d full=%d reason=dead-tail-too-short cut=%d",
+                             plen, full_len, cut)
+                return result
+            mode = f"dead-tail replay={replay} cut={cut}"
+            keep = full_idx[:cut]
+        else:
+            cut = full_len
+            mode = "live-tail"
+            keep = full_idx
+
+        # The retained span must itself end in a live SWA window, otherwise the
+        # prefill that follows would again start from nothing.
+        tail = keep[-win_a:].to(torch.int64)
+        locs = cache.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(tail)
+        neg = int((locs < 0).sum())
+        if neg:
+            _promote_log("[promote-diag] prompt=%d full=%d reason=given-up-tail-unmapped %d/%d mode=%s",
+                         plen, full_len, neg, win_a, mode)
+            return result
+
+        _promote_log("[promote] prompt=%d full_len=%d keep=%d window=%d mode=%s",
+                     plen, full_len, cut, win_a, mode)
+        return result._replace(
+            device_indices=keep,
+            last_device_node=node_id,
+            last_host_node=node_id,
+            best_match_node=node_id,
+            full_kv_hit_length=full_len,
+            host_hit_length=0,
+            swa_host_hit_length=0,
+            swa_branching_seqlen=None,
+        )
+    except Exception as exc:
+        _promote_log("[promote-diag] reason=exc %s: %s", type(exc).__name__, exc)
+        return result
+
+
 class UnifiedRadixCache(BasePrefixCache):
     def __init__(
         self,
@@ -559,6 +676,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
+        result = _promote_dead_head_match(self, params, result)
         for component in self._components_tuple:
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
