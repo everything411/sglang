@@ -665,6 +665,21 @@ class _IndexerRegion:
     page_aligned_only: bool
 
 
+def _u8_page_rows(buffers):
+    """Re-view per-layer KV buffers as uint8, one flat byte row per page.
+
+    DeepSeek-V4 device KV buffers are bf16 (2 bytes/element) while every host pool and
+    HiCache transfer op works in bytes.  Without this a bf16 device row of 131072
+    elements is compared against a 262144-byte host row, i.e. a 2x mismatch.
+    """
+    import torch as _torch
+
+    out = []
+    for b in buffers:
+        out.append(b.reshape(b.shape[0], -1).view(_torch.uint8))
+    return out
+
+
 def _dsv4_indexer_regions(kvcache: Any, page_size: int) -> list[_IndexerRegion]:
     """
     Resolve the indexer HiCache regions, hiding the FP8/FP4 split from the
@@ -786,7 +801,15 @@ def _dsv4_low_ratio_entries(
         layer_mapping = {
             source - kvcache.start_layer: index for index, source in enumerate(sources)
         }
-        regions = [(names[0], kv_pool, kv_pool.kv_buffer)]
+        # hicache-kv-u8fix: the main-KV device buffers are bf16 (2 bytes/elem) while
+        # the host pool and the whole-page transfer op work in BYTES.  Re-view them as
+        # uint8 and flatten each page row, exactly like the indexer regions below, or
+        # the op sees 131072 elems vs a 262144-byte host row and raises.
+        kv_rows = [
+            _buf[: (_buf.shape[0])].contiguous().view(torch.uint8).reshape(_buf.shape[0], -1)
+            for _buf in kv_pool.kv_buffer
+        ]
+        regions = [(names[0], kv_pool, kv_rows)]
         if index_pool.index_k_with_scale_buffer is not None:
             index_regions = [(names[1], index_pool.index_k_with_scale_buffer)]
         else:
@@ -964,10 +987,12 @@ def build_deepseek_v4_hicache_stack(
     if has_paged_swa:
         swa_host_pool = DeepSeekV4PagedHostPool(
             pool_name=str(PoolName.SWA),
-            device_buffers=[
-                *kvcache.swa_kv_pool.kv_buffer,
-                *mtp_swa_device_buffers,
-            ],
+            device_buffers=_u8_page_rows(
+                [
+                    *kvcache.swa_kv_pool.kv_buffer,
+                    *mtp_swa_device_buffers,
+                ]
+            ),
             item_bytes=kvcache.swa_kv_pool.bytes_per_page_padded,
             num_host_pages=swa_num_host_pages,
             slot_page_size=kvcache.swa_page_size,
@@ -1642,7 +1667,7 @@ def build_swa_draft_pools(
         )
         host_pool = DeepSeekV4PagedHostPool(
             pool_name=str(PoolName.DRAFT_SWA),
-            device_buffers=draft_swa_pool.kv_buffer,
+            device_buffers=_u8_page_rows(draft_swa_pool.kv_buffer),
             item_bytes=draft_swa_pool.bytes_per_page_padded,
             num_host_pages=target_swa_host_pool.num_host_pages,
             slot_page_size=draft_swa_pool.page_size,
