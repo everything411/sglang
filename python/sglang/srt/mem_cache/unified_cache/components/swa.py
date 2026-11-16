@@ -58,53 +58,6 @@ if TYPE_CHECKING:
     )
 
 
-_SWA_N = {"tomb": 0, "val": 0, "last_val": 0.0}
-
-
-def _probe_ts2():
-    import time as _t
-    return _t.strftime("%H:%M:%S", _t.localtime())
-
-
-def _probe_tomb(node, freed):
-    """Every SWA tombstone: which node died, how hot, and is it leaf-side?"""
-    try:
-        import logging
-        hc = getattr(node, "hit_count", 0)
-        kids = getattr(node, "children", None)
-        nkids = len(kids) if kids is not None else -1
-        _SWA_N["tomb"] += 1
-        logging.getLogger(__name__).warning(
-            "[swa-tomb] #%d ts=%s key_len=%d freed=%d hit_count=%d children=%d",
-            _SWA_N["tomb"], _probe_ts2(), len(getattr(node, "key", [])), freed, hc, nkids,
-        )
-    except Exception:
-        pass
-
-
-def _probe_val(node, prev, has_host, req_ring):
-    """First rejecting node of a walk, with the length accumulated before it."""
-    try:
-        import time as _t
-        now = _t.time()
-        if now - _SWA_N["last_val"] < 0.5:
-            return
-        _SWA_N["last_val"] = now
-        kids = getattr(node, "children", None)
-        nkids = len(kids) if kids is not None else -1
-        _SWA_N["val"] += 1
-        import logging
-        logging.getLogger(__name__).warning(
-            "[swa-val] #%d ts=%s key_len=%d prev_acc=%s hit_count=%d children=%d "
-            "has_host=%s req_ring=%s evicted=%s",
-            _SWA_N["val"], _probe_ts2(), len(getattr(node, "key", [])),
-            prev, getattr(node, "hit_count", 0), nkids, has_host, req_ring,
-            getattr(node, "evicted", "?"),
-        )
-    except Exception:
-        pass
-
-
 class SWAComponent(TreeComponent):
     """Sliding window attention component.
 
@@ -381,7 +334,6 @@ class SWAComponent(TreeComponent):
             # HiCache: a host-only tombstone is a valid match boundary too
             # — load_back will restore SWA from host before use.
             if cd.value is None and (match_device_only or cd.host_value is None):
-                _probe_val(node, state["len"], cd.host_value is not None, swa_req_ring)
                 state["len"] = 0
                 if swa_req_ring and (node.backuped or not node.evicted):
                     return True
@@ -719,7 +671,6 @@ class SWAComponent(TreeComponent):
             freed = len(cd.value)
             self.tree_core.component_evictable_size_[ct] -= freed
             cd.value = None
-            _probe_tomb(node, freed)
 
         # Host layer
         host_lru = self.tree_core.host_lru_lists[ct]
