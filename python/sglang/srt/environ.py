@@ -739,6 +739,7 @@ class Envs:
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(False)
+    SGLANG_DSV4_PREFILL_SPLIT_KV = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
