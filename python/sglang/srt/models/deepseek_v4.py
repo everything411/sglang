@@ -5960,6 +5960,34 @@ def _dequant_fp8_wo_a(
     yield from weights_dict.items()
 
 
+def _checkpoint_has_wo_a_scale() -> bool:
+    """True if this checkpoint ships fp8 ``wo_a`` scales (i.e. wo_a needs the
+    streaming dequant pass).  Scanning the safetensors headers costs a few ms;
+    driving the full weight stream instead costs an extra checkpoint read
+    (~469 GB here), so prefer the header scan whenever the answer is 'no'."""
+    import glob
+    import json
+    import os
+    import struct
+
+    try:
+        from sglang.srt.runtime_context import get_model
+
+        model_path = get_model().model_path
+    except Exception:
+        return True  # unknown context -> keep the old streaming behaviour
+    try:
+        for path in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
+            with open(path, "rb") as f:
+                header_len = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(header_len))
+            if any(k.endswith(".wo_a.scale") for k in header):
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _prepare_deepseek_v4_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
@@ -5968,6 +5996,12 @@ def _prepare_deepseek_v4_weights(
 
     if quant_config is not None and quant_config.get_name() == "expert_pack":
         logger.info("Keep Expert Pack GGUF weights on the streaming load path")
+        return weights
+    if not _checkpoint_has_wo_a_scale():
+        logger.info(
+            "checkpoint has no fp8 wo_a scales (bf16 wo_a); skipping the "
+            "streaming wo_a dequant pass (avoids a full extra checkpoint read)"
+        )
         return weights
     return _dequant_fp8_wo_a_streaming(weights)
 
