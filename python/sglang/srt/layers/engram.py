@@ -714,19 +714,40 @@ class _HostTable:
                 "Engram host table: MADV_HUGEPAGE unavailable, continuing without huge-page advice"
             )
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
-        if layout == "per_rank":
-            # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+        self.pinned = False
+        self.device_ptr = None
         if layout == "shared":
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
-        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
+        # Pre-faulting and pinning are deferred to ensure_pinned(): doing them here
+        # would materialise the whole table during model construction, i.e. before a
+        # single checkpoint byte has been read, and the loader's page cache would
+        # then have to fit next to those pages. finish_load() pins the table once
+        # every weight is already on the device.
+
+    def ensure_pinned(self) -> None:
+        """Materialise and pin the table. Idempotent.
+
+        Called from finish_load(), i.e. after the weight stream is done. It may also
+        be called from a forward pass if a table somehow exists without a load.
+        """
+        if self.pinned:
+            return
+        if self.layout == "per_rank":
+            # Cached checkpoint pages, left by the loader, make the 512 MiB
+            # huge-page faults fall back, so empty them first.
+            _drop_page_cache_once("before pre-faulting the per-rank shard")
+            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+        err = torch.cuda.cudart().cudaHostRegister(
+            self.bytes.data_ptr(), self.nbytes, 0
+        )
         if int(err) != 0:
-            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+            raise RuntimeError(
+                f"cudaHostRegister({self.nbytes} bytes) failed: {err}"
+            )
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+        self.pinned = True
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
@@ -768,11 +789,14 @@ class _HostTable:
             time.sleep(1.0)
 
     def finish_load(self, label: str):
+        # Pin first, unconditionally: a table that was created but received no rows
+        # still has to be registered before any forward reads it.
+        self.ensure_pinned()
+        if self.layout == "shared":
+            self.group.barrier()
         if not self.dirty:
             return
         self.dirty = False
-        if self.layout == "shared":
-            self.group.barrier()
         mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
         if self.layout == "per_rank" and huge_kb < mapped_kb * 0.98:
             # The loader's own reads refilled the page cache; empty it again so the
@@ -853,8 +877,10 @@ class EngramEmbedding(nn.Module):
         scale = raw[w_bytes:].view(s_dtype).view(n, dim // block_size)
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
-        device_ptr = self.host_table.device_ptr
-        self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
+        # The device alias only exists once the table is pinned; finish_load() does
+        # that after the weight stream, so cache the split offset and resolve the
+        # pointers lazily in _table_ptrs().
+        self._host_table_w_bytes = w_bytes
 
     @property
     def _shared(self) -> bool:
@@ -863,7 +889,9 @@ class EngramEmbedding(nn.Module):
     def _table_ptrs(self) -> tuple[int, int]:
         if self.host_table is None:
             return self.weight.data_ptr(), self.scale.data_ptr()
-        return self._host_table_ptrs
+        self.host_table.ensure_pinned()
+        device_ptr = self.host_table.device_ptr
+        return device_ptr, device_ptr + self._host_table_w_bytes
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows = slice(self.row_start, self.row_start + self.rows)
