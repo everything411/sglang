@@ -292,6 +292,11 @@ class Envs:
     #        group at offset (r * k), improving multi-rank I/O concurrency while
     #        keeping access relatively ordered.
     SGLANG_SORT_WEIGHT_FILES = EnvInt(0)
+    # Stream the DeepSeek-V4.1 engram table shards ("*-engram.safetensors") after
+    # every other shard. The engram tables are pinned, unreclaimable host memory, so
+    # reading them first makes the loader's page cache coexist with hundreds of GiB
+    # of pinned pages; last, the kernel can reclaim that cache before they grow.
+    SGLANG_LOAD_ENGRAM_LAST = EnvBool(True)
     SGLANG_DISABLED_MODEL_ARCHS = EnvTuple(tuple())
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.

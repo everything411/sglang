@@ -150,6 +150,16 @@ _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 
+def _is_engram_shard(path: str) -> bool:
+    """True for a DeepSeek-V4.1 engram table shard (``model-layers-*-engram``).
+
+    Those shards are the only ones whose tensors land in a pinned host table
+    instead of device memory, so they are streamed last (SGLANG_LOAD_ENGRAM_LAST).
+    """
+    base = os.path.basename(path)
+    return base.endswith(".safetensors") and "-engram" in base
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
@@ -595,6 +605,23 @@ class DefaultModelLoader(BaseModelLoader):
                         n = len(group)
                         staggered.extend(group[(j + tp_rank * k) % n] for j in range(n))
                     hf_weights_files = staggered
+
+        # Engram shards last (see SGLANG_LOAD_ENGRAM_LAST). The engram tables are the
+        # only multi-hundred-GiB host allocation made during a load: they are pinned
+        # and unreclaimable, so reading them early makes the loader's page cache (up
+        # to a whole checkpoint) coexist with them. Streaming them last lets the
+        # kernel reclaim that cache first, so the peak is ~max(cache, tables)
+        # instead of the sum.
+        if envs.SGLANG_LOAD_ENGRAM_LAST.get() and len(hf_weights_files) > 1:
+            rest = [f for f in hf_weights_files if not _is_engram_shard(f)]
+            engram = [f for f in hf_weights_files if _is_engram_shard(f)]
+            if engram:
+                logger.info(
+                    "Loading %d engram shard(s) last: %s",
+                    len(engram),
+                    ", ".join(os.path.basename(f) for f in engram),
+                )
+                hf_weights_files = rest + engram
 
         return hf_folder, hf_weights_files, use_safetensors
 
