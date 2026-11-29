@@ -538,6 +538,18 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 page_size=1,
             )
         elif io_backend == "direct" and self.layout == "page_first_direct":
+            logger.warning(
+                "[hicache-shapes] pool=%s item_bytes=%d layer_num=%d "
+                "pages=%d rows=%d dst=%s src0=%s src_all=%s",
+                self.pool_name,
+                self.item_bytes,
+                self.layer_num,
+                self.num_host_pages,
+                int(host_rows.numel()),
+                tuple(self.kv_buffer.shape),
+                tuple(self.device_buffers[0].shape) if self.device_buffers else None,
+                [tuple(t.shape) for t in self.device_buffers],
+            )
             transfer_kv_all_layer_direct_lf_pf(
                 src_ptrs=self.device_buffers,
                 dst_ptrs=[self.kv_buffer],
