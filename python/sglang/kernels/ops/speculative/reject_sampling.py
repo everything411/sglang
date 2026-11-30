@@ -68,8 +68,14 @@ def speculative_sampling_classic_kernel(
                 + (step - 1) * stride_dp_s
                 + draft_token * stride_dp_v
             )
-            q_is_prob = (q > 0.0) & (q <= 1.0)
-            prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+            # A probability has to be positive; the upper bound only guards against
+            # non-probabilities. A saturated draft distribution can still round one
+            # ulp above 1.0, and treating that as "not a probability" zeroes the whole
+            # prefix, so clamp instead of rejecting (upstream issue #42568).
+            q_pos = q > 0.0
+            prefix_prob = tl.where(
+                q_pos, tl.minimum(prefix_prob * p / tl.minimum(q, 1.0), 1.0), 0.0
+            )
             prefix_probs += (prefix_prob,)
 
         for step in tl.static_range(NUM_SLOTS - 1, 0, -1):
@@ -144,9 +150,11 @@ def speculative_sampling_classic_kernel(
                 + draft_token * stride_dp_v
             )
             coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
-            # A proposal token must have positive probability under its draft distribution.
-            q_is_prob = (q > 0.0) & (q <= 1.0)
-            if q_is_prob & (coin * q < p):
+            # A proposal token must have positive probability under its draft
+            # distribution; an ulp above 1.0 is rounding, not an invalid draft, so
+            # clamp it for the accept test (upstream issue #42568).
+            q_pos = q > 0.0
+            if q_pos & (coin * tl.minimum(q, 1.0) < p):
                 num_accept += 1
                 cur_prob_row = step
                 tl.store(Predicts + last_accepted_global_idx, draft_token)
@@ -191,7 +199,13 @@ def speculative_sampling_classic_kernel(
                 # Treat any non-probability q (NaN, +-inf, negative) as 0: the
                 # residual falls back to p. A comparison against NaN is false, so
                 # the range test rejects it along with the infinities.
-                q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+                # Same rule as the accept test: an ulp above 1.0 is rounding, so
+                # clamp it; NaN and infinities still fall through to 0.
+                q_val = tl.where(
+                    (q_val >= 0.0) & (q_val <= 1.0),
+                    q_val,
+                    tl.where((q_val > 1.0) & (q_val < 1e30), 1.0, 0.0),
+                )
                 diff = residual_scale * p_val - q_val
                 val = tl.where(diff > 0.0, diff, 0.0)
 
@@ -219,7 +233,13 @@ def speculative_sampling_classic_kernel(
                 q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
                 q_val = tl.load(q_ptr, mask=mask, other=0.0)
                 # Same guard as pass 1.
-                q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+                # Same rule as the accept test: an ulp above 1.0 is rounding, so
+                # clamp it; NaN and infinities still fall through to 0.
+                q_val = tl.where(
+                    (q_val >= 0.0) & (q_val <= 1.0),
+                    q_val,
+                    tl.where((q_val > 1.0) & (q_val < 1e30), 1.0, 0.0),
+                )
                 diff = residual_scale * p_val - q_val
                 val = tl.where(diff > 0.0, diff, 0.0)
 
