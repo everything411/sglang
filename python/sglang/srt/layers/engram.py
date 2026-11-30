@@ -823,6 +823,70 @@ class _HostTable:
             logger.info(msg)
 
 
+_engram_dtype_mismatch_reported = False
+
+
+@functools.lru_cache(maxsize=8)
+def _checkpoint_engram_dtypes(model_path: str) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """(weight_dtype, scale_dtype) of the engram table this checkpoint ships.
+
+    Reads only the safetensors headers of the ``*-engram*.safetensors`` shards, so it
+    costs a few ms instead of touching the ~200 GiB of table data.
+    """
+    import json
+    import struct
+
+    for path in sorted(glob.glob(os.path.join(model_path, "*-engram*.safetensors"))):
+        try:
+            with open(path, "rb") as f:
+                header_len = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(header_len))
+        except (OSError, ValueError, struct.error):
+            continue
+        weight_dtype = scale_dtype = None
+        for key, info in header.items():
+            if key == "__metadata__":
+                continue
+            if key.endswith(".engram.embed.weight"):
+                weight_dtype = info.get("dtype")
+            elif key.endswith(".engram.embed.weight_scale"):
+                scale_dtype = info.get("dtype")
+        if weight_dtype is not None or scale_dtype is not None:
+            return weight_dtype, scale_dtype
+    return None
+
+
+def _engram_use_int8(quant_config) -> bool:
+    """Pick the engram table layout from the checkpoint, not from the quant method.
+
+    The two layouts are (int8 payload, bf16 block scales) and (fp8 e4m3 payload, e8m0
+    scales); they are not interchangeable.  A W4A8 compressed-tensors run still ships
+    int8 engram tables, but ``quant_config.get_name()`` is not "w8a8_int8" there, so the
+    old rule allocated the fp8/e8m0 layout: the scales then failed to load (the
+    checkpoint calls them weight_scale) and every gathered row dequantized to zero.
+    """
+    from_config = quant_config is not None and quant_config.get_name() == "w8a8_int8"
+    try:
+        model_path = get_model().model_path
+    except (ValueError, AttributeError):
+        return from_config
+    dtypes = _checkpoint_engram_dtypes(model_path)
+    if dtypes is None:
+        return from_config
+    weight_dtype, scale_dtype = dtypes
+    # The block scales are the discriminating tensor: I8 weights pair with bf16 scales,
+    # fp8 weights with the u8/e8m0 exponent bytes.
+    if scale_dtype == "BF16":
+        return True
+    if scale_dtype in ("U8", "F8_E8M0"):
+        return False
+    if weight_dtype == "I8":
+        return True
+    if weight_dtype is not None:
+        return False
+    return from_config
+
+
 class EngramEmbedding(nn.Module):
     """One layer's fp8 hash table with e8m0 block scales, dequantized on lookup.
 
@@ -894,6 +958,22 @@ class EngramEmbedding(nn.Module):
         return device_ptr, device_ptr + self._host_table_w_bytes
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        global _engram_dtype_mismatch_reported
+        if loaded_weight.dtype != param.dtype:
+            # The table layout is chosen from the checkpoint header, so a mismatch means
+            # the scan missed the engram tensors (e.g. an unusual shard name). Casting
+            # is lossy: int8 -> e4m3 drops the low mantissa bits, bf16 -> e8m0 keeps
+            # only the exponent. Report it once and keep going.
+            if not _engram_dtype_mismatch_reported:
+                _engram_dtype_mismatch_reported = True
+                logger.warning(
+                    "engram table dtype mismatch: checkpoint=%s table=%s; casting "
+                    "(lossy). Check that SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE sees the "
+                    "same checkpoint the loader does.",
+                    loaded_weight.dtype,
+                    param.dtype,
+                )
+            loaded_weight = loaded_weight.to(param.dtype)
         rows = slice(self.row_start, self.row_start + self.rows)
         if self._shared:
             param.data[rows].copy_(loaded_weight[rows])
@@ -1104,10 +1184,7 @@ class Engram(nn.Module):
                     f"{rotation_name}: requires offline_fusions.engram_value=true"
                 )
             self.global_rotation = build_rotation(rotation_config)
-        use_int8 = (
-            quant_config is not None
-            and quant_config.get_name() == "w8a8_int8"
-        )
+        use_int8 = _engram_use_int8(quant_config)
         self.embed = EngramEmbedding(
             layout.num_embeddings[self.layer_hash_index], layout.head_dim, layer_id, use_int8
         )
